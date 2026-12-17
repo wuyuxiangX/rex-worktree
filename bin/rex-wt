@@ -1,0 +1,1001 @@
+#!/usr/bin/env python3
+"""
+rex-wt: Native Git worktree workflow CLI for Rex terminal (and standalone use).
+
+Supports:
+  - 1 Repo = 1 Session, 1 Worktree = 1 Tab model in Rex
+  - Zero-friction random codename generation & smart base branch discovery
+  - Untracked file copying (e.g. .env, .env.local) & optional setup hooks
+  - Bulletproof main-repo protection + dirty/unpushed safety checks
+  - Sub-millisecond atomic move + background rm -rf for massive repos (node_modules, etc.)
+  - Agent-initiated /wt-close self-teardown (--from-agent)
+  - Stale worktree & background trash pruning
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+VERSION = "0.1.0"
+
+ADJECTIVES = [
+    "amber", "astral", "brisk", "calm", "cedar", "clear", "coral", "crisp",
+    "ember", "fair", "fleet", "gentle", "golden", "happy", "ivory", "jade",
+    "kind", "lucid", "maple", "mellow", "mint", "misty", "nimble", "noble",
+    "olive", "opal", "pearl", "pine", "placid", "quiet", "rapid", "rosy",
+    "sage", "silver", "solar", "steady", "sunny", "swift", "teal", "velvet",
+    "vivid", "warm",
+]
+
+NOUNS = [
+    "badger", "brook", "cliff", "cove", "crane", "creek", "crest", "dune",
+    "falcon", "fern", "finch", "fjord", "fox", "gate", "glade", "grove",
+    "harbor", "hawk", "heath", "heron", "isle", "jay", "larch", "lark",
+    "linden", "lynx", "meadow", "otter", "owl", "peak", "perch", "plume",
+    "quail", "ridge", "river", "robin", "shoal", "spruce", "swift", "trail",
+    "tulip", "vale", "wren",
+]
+
+AGENT_NAMES = {"pi", "agy", "claude", "codex", "gemini", "opencode", "copilot", "crush", "vibe"}
+SHELL_NAMES = {"zsh", "bash", "fish", "sh"}
+DEFAULT_WORKTREE_ROOT = os.environ.get("REX_WORKTREE_ROOT", "~/code/worktrees")
+DEFAULT_BRANCH_PREFIX = os.environ.get("REX_WORKTREE_BRANCH_PREFIX", "feat/")
+
+
+def die(msg: str, code: int = 1) -> None:
+    sys.stderr.write(f"Error: {msg}\n")
+    sys.exit(code)
+
+
+def git(cwd: str, *args: str, check: bool = False) -> Tuple[int, str, str]:
+    p = subprocess.run(
+        ["git", "-C", cwd, *args],
+        capture_output=True,
+        text=True,
+    )
+    if check and p.returncode != 0:
+        raise RuntimeError(p.stderr.strip() or p.stdout.strip() or f"git {' '.join(args)} failed")
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def resolve_repo_context(repo_dir: str) -> Tuple[str, str, str]:
+    """Return (src_dir, main_repo, repo_name) or raise RuntimeError."""
+    src = os.path.realpath(os.path.expanduser(repo_dir or os.getcwd()))
+    if not os.path.isdir(src):
+        raise RuntimeError(f"Directory does not exist: {src}")
+    rc, common_dir, _ = git(src, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if rc != 0 or not common_dir:
+        raise RuntimeError(f"Not a Git repository: {src}")
+    main_repo = os.path.realpath(os.path.dirname(common_dir))
+    repo_name = os.path.basename(main_repo)
+    return src, main_repo, repo_name
+
+
+def expand_worktree_root(root_arg: Optional[str]) -> str:
+    raw = root_arg if root_arg is not None else DEFAULT_WORKTREE_ROOT
+    return os.path.realpath(os.path.expanduser(raw))
+
+
+def shorten_home(path: str) -> str:
+    home = os.path.realpath(os.path.expanduser("~"))
+    if path == home:
+        return "~"
+    if path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def is_independent_worktree(wt_root: str, main_repo: str) -> bool:
+    """True iff wt_root is a separate linked git worktree and NEVER the main repo or / or ~."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    real_wt = os.path.realpath(wt_root)
+    real_main = os.path.realpath(main_repo)
+    if not real_wt or real_wt in ("/", home) or real_wt == real_main:
+        return False
+    return os.path.isfile(os.path.join(real_wt, ".git"))
+
+
+def worktree_git_stats(wt_path: str) -> Tuple[str, int, int]:
+    """Return (branch, dirty_count, unpushed_count) for a worktree path."""
+    _, branch, _ = git(wt_path, "symbolic-ref", "--quiet", "--short", "HEAD")
+    _, dirty_out, _ = git(wt_path, "status", "--porcelain")
+    dirty = sum(1 for line in dirty_out.splitlines() if line.strip())
+    rc_u, _, _ = git(wt_path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if rc_u == 0:
+        _, unpushed_s, _ = git(wt_path, "rev-list", "--count", "@{u}..HEAD")
+    else:
+        _, unpushed_s, _ = git(wt_path, "rev-list", "--count", "HEAD", "--not", "--remotes")
+    unpushed = int(unpushed_s) if unpushed_s.isdigit() else 0
+    return branch, dirty, unpushed
+
+
+def compute_slug(wt_root: str, main_repo: str) -> str:
+    slug = os.path.basename(wt_root)
+    if slug == os.path.basename(main_repo):
+        slug = os.path.basename(os.path.dirname(wt_root))
+    return slug
+
+
+def parse_worktree_list(main_repo: str) -> List[Dict[str, Any]]:
+    """Parse `git worktree list --porcelain` into structured entries."""
+    rc, out, _ = git(main_repo, "worktree", "list", "--porcelain")
+    if rc != 0 or not out:
+        return []
+    entries: List[Dict[str, Any]] = []
+    cur: Dict[str, Any] = {}
+    for line in out.splitlines():
+        if not line.strip():
+            if cur:
+                entries.append(cur)
+                cur = {}
+            continue
+        if line.startswith("worktree "):
+            cur["path"] = os.path.realpath(line[len("worktree "):].strip())
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):].strip()[:8]
+        elif line.startswith("branch "):
+            ref = line[len("branch "):].strip()
+            cur["branch"] = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        elif line == "detached":
+            cur["detached"] = True
+        elif line == "bare":
+            cur["bare"] = True
+        elif line.startswith("prunable"):
+            cur["prunable"] = True
+        elif line.startswith("locked"):
+            cur["locked"] = True
+    if cur:
+        entries.append(cur)
+
+    real_main = os.path.realpath(main_repo)
+    result: List[Dict[str, Any]] = []
+    for e in entries:
+        p = e.get("path", "")
+        if not p:
+            continue
+        is_main = (p == real_main)
+        exists = os.path.isdir(p)
+        dirty, unpushed = 0, 0
+        branch = e.get("branch", "")
+        if exists and not e.get("bare"):
+            b2, dirty, unpushed = worktree_git_stats(p)
+            if b2:
+                branch = b2
+        result.append({
+            "path": p,
+            "short_path": shorten_home(p),
+            "slug": os.path.basename(real_main) if is_main else compute_slug(p, real_main),
+            "branch": branch,
+            "head": e.get("head", ""),
+            "is_main": is_main,
+            "exists": exists,
+            "prunable": bool(e.get("prunable") or not exists),
+            "locked": bool(e.get("locked")),
+            "dirty": dirty,
+            "unpushed": unpushed,
+        })
+    return result
+
+
+def generate_codename(main_repo: str, wt_parent: str, branch_prefix: str) -> str:
+    def taken(slug: str) -> bool:
+        if os.path.exists(os.path.join(wt_parent, slug)):
+            return True
+        branch = f"{branch_prefix}{slug}" if branch_prefix else slug
+        rc, _, _ = git(main_repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+        return rc == 0
+
+    for _ in range(100):
+        cand = f"{random.choice(ADJECTIVES)}-{random.choice(NOUNS)}"
+        if not taken(cand):
+            return cand
+    return f"wt-{random.randint(10000, 99999)}"
+
+
+def sanitize_name(raw: str) -> str:
+    cleaned = re.sub(r"\s+", "-", raw.strip())
+    if ".." in cleaned or cleaned.startswith("/") or cleaned.endswith("/") or "\\" in cleaned:
+        raise RuntimeError(f"Invalid worktree name: {raw!r}")
+    return cleaned
+
+
+def derive_branch_and_slug(raw_name: str, branch_prefix: str) -> Tuple[str, str]:
+    if "/" in raw_name:
+        branch = raw_name
+        slug = raw_name
+        for prefix in ("feat/", "fix/", "chore/", "docs/", "refactor/", "perf/", "test/"):
+            if slug.startswith(prefix):
+                slug = slug[len(prefix):]
+                break
+        slug = slug.replace("/", "-")
+        return branch, slug
+    branch = f"{branch_prefix}{raw_name}" if branch_prefix else raw_name
+    return branch, raw_name
+
+
+def copy_untracked_files(main_repo: str, wt_path: str, patterns: List[str]) -> List[str]:
+    """Copy configured untracked files/globs (e.g. .env, .env.local) from main_repo into wt_path."""
+    copied: List[str] = []
+    real_main = os.path.realpath(main_repo)
+    real_wt = os.path.realpath(wt_path)
+    seen = set()
+    for pat in patterns:
+        pat = pat.strip()
+        if not pat or pat.startswith("/") or ".." in pat.split("/"):
+            continue
+        matches = glob.glob(os.path.join(real_main, pat))
+        for src in matches:
+            real_src = os.path.realpath(src)
+            if not real_src.startswith(real_main + os.sep) or not os.path.isfile(real_src):
+                continue
+            rel = os.path.relpath(real_src, real_main)
+            if rel in seen or rel.startswith(".git" + os.sep):
+                continue
+            seen.add(rel)
+            dst = os.path.join(real_wt, rel)
+            if os.path.exists(dst):
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(real_src, dst)
+            copied.append(rel)
+    return copied
+
+
+def find_rex_bin() -> Optional[str]:
+    candidates = []
+    if os.environ.get("REX_BIN_DIR"):
+        candidates.append(os.path.join(os.environ["REX_BIN_DIR"], "rex"))
+    found = shutil.which("rex")
+    if found:
+        candidates.append(found)
+    for extra in ("/opt/homebrew/bin/rex", "/usr/local/bin/rex"):
+        candidates.append(extra)
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def open_in_rex(session_label: str, window_label: str, wt_path: str) -> Tuple[str, str]:
+    """Open or reuse project Session in Rex with a new Tab at wt_path."""
+    rex_bin = find_rex_bin()
+    if not rex_bin:
+        return "", ""
+    session_id = ""
+    window_id = ""
+    try:
+        ls_out = subprocess.check_output([rex_bin, "ls", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        for s in json.loads(ls_out).get("sessions", []):
+            if s.get("label") == session_label:
+                session_id = s.get("session_id", "")
+                break
+    except Exception:
+        pass
+
+    try:
+        if session_id:
+            w_out = subprocess.check_output(
+                [rex_bin, "window", "new", window_label, "-s", session_id, "-c", wt_path, "--json"],
+                text=True, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            window_id = json.loads(w_out).get("window_id", "")
+        else:
+            c_out = subprocess.check_output(
+                [rex_bin, "new", session_label, "-c", wt_path, "--window", window_label, "--json"],
+                text=True, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            data = json.loads(c_out)
+            session_id = data.get("session_id", "")
+            window_id = data.get("window_id", "")
+    except Exception:
+        return session_id, window_id
+
+    if session_id:
+        try:
+            cl_out = subprocess.check_output([rex_bin, "client", "ls", "--json"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+            clients = json.loads(cl_out).get("clients", [])
+            app_cid = next((c.get("client_id", "") for c in clients if (c.get("info") or {}).get("kind") == "app"), "")
+            if app_cid:
+                sel_args: Dict[str, Any] = {"session_id": session_id}
+                if window_id:
+                    sel_args["window_id"] = window_id
+                payload = json.dumps({"client_id": app_cid, "action": "session.select", "args": sel_args, "origin": "cli"})
+                subprocess.run([rex_bin, "api", "call", "client.perform", payload], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+    return session_id, window_id
+
+
+def fast_remove_worktree(
+    wt_root: str,
+    main_repo: str,
+    branch: str,
+    delete_branch: bool,
+    force: bool,
+    log_file: str = "/tmp/rex-worktree.log",
+) -> str:
+    """
+    Atomically move wt_root aside (<1ms), prune git metadata, delete optional branch,
+    and remove the moved directory tree asynchronously in a detached session so huge
+    repos (e.g. node_modules) never block or exceed Rex action timeouts.
+    """
+    real_wt = os.path.realpath(wt_root)
+    real_main = os.path.realpath(main_repo)
+    if not is_independent_worktree(real_wt, real_main):
+        raise RuntimeError(f"Refusing to remove non-worktree path: {real_wt}")
+
+    parent_dir = os.path.dirname(real_wt)
+    is_nested = (
+        os.path.basename(real_wt) == os.path.basename(real_main)
+        and f"{os.sep}worktrees{os.sep}" in parent_dir
+        and parent_dir != real_main
+    )
+    trash_parent = os.path.dirname(parent_dir) if is_nested else parent_dir
+    slug = os.path.basename(parent_dir) if is_nested else os.path.basename(real_wt)
+    trash_path = os.path.join(trash_parent, f".deleting-{slug}-{int(time.time())}-{os.getpid()}")
+
+    os.rename(real_wt, trash_path)
+
+    if is_nested and os.path.isdir(parent_dir):
+        try:
+            entries = os.listdir(parent_dir)
+            if entries == [".DS_Store"]:
+                os.remove(os.path.join(parent_dir, ".DS_Store"))
+            os.rmdir(parent_dir)
+        except OSError:
+            pass
+
+    git(real_main, "worktree", "prune")
+
+    if delete_branch and branch:
+        flag = "-D" if force else "-d"
+        git(real_main, "branch", flag, branch)
+
+    bg_script = (
+        'trash="$1"; log_file="$2"; sleep 1; '
+        'rm -rf "$trash" 2>/dev/null || { sleep 2; rm -rf "$trash" 2>/dev/null || true; }; '
+        'ts="$(date "+%Y-%m-%d %H:%M:%S")"; '
+        'if [ -e "$trash" ]; then printf "%s BG_RM_REMAINING path=%s\\n" "$ts" "$trash" >> "$log_file"; '
+        'else printf "%s BG_RM_DONE path=%s\\n" "$ts" "$trash" >> "$log_file"; fi'
+    )
+    subprocess.Popen(
+        ["/bin/sh", "-c", bg_script, "_", trash_path, log_file],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    return trash_path
+
+
+# ---------------------------------------------------------------- subcommands
+
+def cmd_bases(args: argparse.Namespace) -> None:
+    try:
+        src_dir, main_repo, repo_name = resolve_repo_context(args.repo)
+    except RuntimeError as e:
+        die(str(e))
+
+    def commit_summary(ref: str) -> str:
+        rc, out, _ = git(main_repo, "log", "-1", "--pretty=format:%h %s", ref)
+        return out if rc == 0 else ""
+
+    def ref_exists(ref: str) -> bool:
+        rc, _, _ = git(main_repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
+        return rc == 0
+
+    items: List[Dict[str, Any]] = []
+    seen = set()
+
+    def add_item(ref_id: str, title: str, subtitle: str) -> None:
+        if ref_id in seen:
+            return
+        seen.add(ref_id)
+        items.append({"id": ref_id, "title": title, "subtitle": subtitle, "icon": "branch"})
+
+    rc, origin_head, _ = git(main_repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if rc == 0 and origin_head and ref_exists(origin_head):
+        add_item(origin_head, f"{origin_head} (default)", commit_summary(origin_head))
+
+    for ref in ("origin/main", "origin/master", "origin/release", "origin/develop", "origin/dev"):
+        if ref_exists(ref):
+            add_item(ref, ref, commit_summary(ref))
+
+    rc_cur, cur_branch, _ = git(src_dir, "rev-parse", "--abbrev-ref", "HEAD")
+    if rc_cur == 0 and cur_branch:
+        if cur_branch == "HEAD":
+            add_item("HEAD", "HEAD (detached)", commit_summary("HEAD"))
+        else:
+            add_item(cur_branch, f"{cur_branch} (current)", commit_summary(cur_branch))
+
+    rc_lb, lb_out, _ = git(
+        main_repo,
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--count=15",
+        "--format=%(refname:short)\t%(objectname:short) %(subject)",
+        "refs/heads",
+    )
+    if rc_lb == 0 and lb_out:
+        for line in lb_out.splitlines():
+            parts = line.split("\t", 1)
+            b = parts[0]
+            sub = parts[1] if len(parts) > 1 else ""
+            if b and ref_exists(b):
+                add_item(b, b, sub)
+
+    payload = {
+        "repo_name": repo_name,
+        "main_repo": main_repo,
+        "bases": items,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        for it in items:
+            print(f"{it['id']}\t{it['subtitle']}")
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    try:
+        src_dir, main_repo, repo_name = resolve_repo_context(args.repo)
+    except RuntimeError as e:
+        die(str(e))
+
+    rc_top, cur_top, _ = git(src_dir, "rev-parse", "--show-toplevel")
+    cur_real = os.path.realpath(cur_top) if rc_top == 0 and cur_top else ""
+    wts = parse_worktree_list(main_repo)
+    for w in wts:
+        w["is_current"] = (w["path"] == cur_real)
+
+    payload = {
+        "repo_name": repo_name,
+        "main_repo": main_repo,
+        "current_path": cur_real,
+        "worktrees": wts,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        for w in wts:
+            mark = "●" if w["is_current"] else "○"
+            tag = " [main]" if w["is_main"] else ""
+            stat_parts = []
+            if w["dirty"]:
+                stat_parts.append(f"{w['dirty']} dirty")
+            if w["unpushed"]:
+                stat_parts.append(f"{w['unpushed']} unpushed")
+            if w["prunable"]:
+                stat_parts.append("prunable")
+            stat_str = f" ({', '.join(stat_parts)})" if stat_parts else ""
+            print(f"{mark} {w['slug']}{tag}  {w['branch'] or w['head']}{stat_str}  {w['short_path']}")
+
+
+def cmd_inspect(args: argparse.Namespace) -> None:
+    try:
+        src_dir, main_repo, repo_name = resolve_repo_context(args.repo)
+    except RuntimeError as e:
+        out = {"ok": False, "is_main": False, "error": str(e)}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False))
+            return
+        die(str(e))
+
+    rc, wt_root, _ = git(src_dir, "rev-parse", "--show-toplevel")
+    if rc != 0 or not wt_root:
+        out = {"ok": False, "is_main": False, "error": f"Not inside a Git worktree: {src_dir}"}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False))
+            return
+        die(out["error"])
+
+    wt_root = os.path.realpath(wt_root)
+    if not is_independent_worktree(wt_root, main_repo):
+        out = {
+            "ok": False,
+            "is_main": True,
+            "repo_name": repo_name,
+            "main_repo": main_repo,
+            "wt_root": wt_root,
+            "error": f"Refusing to remove main repository ({main_repo}).",
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False))
+            return
+        die(out["error"])
+
+    branch, dirty, unpushed = worktree_git_stats(wt_root)
+    slug = compute_slug(wt_root, main_repo)
+    out = {
+        "ok": True,
+        "is_main": False,
+        "repo_name": repo_name,
+        "wt_root": wt_root,
+        "short_path": shorten_home(wt_root),
+        "main_repo": main_repo,
+        "branch": branch,
+        "slug": slug,
+        "dirty": dirty,
+        "unpushed": unpushed,
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"worktree: {wt_root}")
+        print(f"main:     {main_repo}")
+        print(f"branch:   {branch or '(detached HEAD)'}")
+        print(f"dirty:    {dirty}, unpushed: {unpushed}")
+
+
+def cmd_new(args: argparse.Namespace) -> None:
+    try:
+        src_dir, main_repo, repo_name = resolve_repo_context(args.repo)
+    except RuntimeError as e:
+        die(str(e))
+
+    wt_root_base = expand_worktree_root(args.worktree_root)
+    wt_parent = os.path.join(wt_root_base, repo_name)
+    branch_prefix = args.branch_prefix if args.branch_prefix is not None else DEFAULT_BRANCH_PREFIX
+
+    pos = list(args.positional)
+    if args.auto or len(pos) == 0:
+        raw_name = generate_codename(main_repo, wt_parent, branch_prefix)
+        base_ref = pos[0] if (args.auto and len(pos) >= 1) else ""
+    else:
+        try:
+            raw_name = sanitize_name(pos[0]) or generate_codename(main_repo, wt_parent, branch_prefix)
+        except RuntimeError as e:
+            die(str(e), 2)
+        base_ref = pos[1] if len(pos) >= 2 else ""
+
+    branch, slug = derive_branch_and_slug(raw_name, branch_prefix)
+
+    # Resolve default base ref if omitted
+    if not base_ref:
+        rc_dh, def_remote, _ = git(main_repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+        candidates = [def_remote] if rc_dh == 0 and def_remote else []
+        candidates += ["origin/main", "origin/master", "HEAD"]
+        for cand in candidates:
+            rc_c, _, _ = git(main_repo, "rev-parse", "--verify", f"{cand}^{{commit}}")
+            if rc_c == 0:
+                base_ref = cand
+                break
+
+    check_dir = src_dir if base_ref == "HEAD" else main_repo
+    rc_bc, base_commit, _ = git(check_dir, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+    if rc_bc != 0 or not base_commit:
+        die(f"Base branch or commit not found: {base_ref}")
+
+    wt_path = os.path.join(wt_parent, slug)
+    if os.path.exists(wt_path):
+        die(f"Worktree directory already exists: {wt_path}")
+
+    os.makedirs(wt_parent, exist_ok=True)
+    rc_ref, _, _ = git(main_repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}")
+    try:
+        if rc_ref == 0:
+            git(main_repo, "worktree", "add", wt_path, branch, check=True)
+        else:
+            git(main_repo, "worktree", "add", "--no-track", "-b", branch, wt_path, base_commit, check=True)
+    except RuntimeError as e:
+        die(str(e))
+
+    copied: List[str] = []
+    if args.copy:
+        patterns: List[str] = []
+        for entry in args.copy:
+            patterns.extend(p.strip() for p in entry.split(",") if p.strip())
+        copied = copy_untracked_files(main_repo, wt_path, patterns)
+
+    if args.setup_cmd:
+        subprocess.run(args.setup_cmd, shell=True, cwd=wt_path, check=False)
+
+    session_label = repo_name
+    window_label = slug
+    session_id = ""
+    window_id = ""
+    if not args.no_rex:
+        session_id, window_id = open_in_rex(session_label, window_label, wt_path)
+
+    payload = {
+        "repo_name": repo_name,
+        "main_repo": main_repo,
+        "wt_path": wt_path,
+        "short_path": shorten_home(wt_path),
+        "branch": branch,
+        "base_ref": base_ref,
+        "slug": slug,
+        "copied": copied,
+        "session_label": session_label,
+        "window_label": window_label,
+        "session_id": session_id,
+        "window_id": window_id,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"Created worktree: {shorten_home(wt_path)}")
+        print(f"  Session / Tab: {session_label} / {window_label}")
+        print(f"  Branch:        {branch} (from {base_ref})")
+        if copied:
+            print(f"  Copied files:  {', '.join(copied)}")
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    target_dir = args.path or args.repo or os.getcwd()
+    try:
+        src_dir, main_repo, _ = resolve_repo_context(target_dir)
+    except RuntimeError as e:
+        die(str(e))
+
+    rc, wt_root, _ = git(src_dir, "rev-parse", "--show-toplevel")
+    if rc != 0 or not wt_root:
+        die(f"Not inside a Git worktree: {src_dir}")
+    wt_root = os.path.realpath(wt_root)
+    if not is_independent_worktree(wt_root, main_repo):
+        die(f"Refusing to remove main repository ({main_repo}).")
+
+    branch, dirty, unpushed = worktree_git_stats(wt_root)
+    if not args.force:
+        if dirty > 0:
+            die(f"Worktree has {dirty} uncommitted change(s). Pass --force to override.")
+        if unpushed > 0:
+            die(f"Branch has {unpushed} unpushed commit(s). Pass --force to override.")
+
+    if args.dry_run:
+        out = {"dry_run": True, "wt_root": wt_root, "main_repo": main_repo, "branch": branch, "delete_branch": args.delete_branch}
+        print(json.dumps(out, ensure_ascii=False) if args.json else f"[dry-run] would remove {wt_root}")
+        return
+
+    try:
+        if args.fast:
+            trash_path = fast_remove_worktree(wt_root, main_repo, branch, args.delete_branch, args.force)
+        else:
+            rm_args = ["worktree", "remove"] + (["--force"] if args.force else []) + ["--", wt_root]
+            rc_rm, _, err_rm = git(main_repo, *rm_args)
+            if rc_rm != 0:
+                if args.force:
+                    shutil.rmtree(wt_root, ignore_errors=True)
+                    git(main_repo, "worktree", "prune")
+                else:
+                    die(err_rm or "git worktree remove failed")
+            if args.delete_branch and branch:
+                git(main_repo, "branch", "-D" if args.force else "-d", branch)
+            trash_path = ""
+    except RuntimeError as e:
+        die(str(e))
+
+    out = {"removed": wt_root, "main_repo": main_repo, "branch": branch, "deleted_branch": bool(args.delete_branch and branch), "trash": trash_path}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"Removed worktree: {shorten_home(wt_root)}")
+
+
+def find_ancestor_pids() -> Tuple[Optional[int], Optional[int]]:
+    pid = os.getpid()
+    found_agent: Optional[int] = None
+    found_shell: Optional[int] = None
+    for _ in range(16):
+        try:
+            ppid_s = subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL).strip()
+            comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL).strip()
+        except Exception:
+            break
+        base = os.path.basename(comm.lstrip("-"))
+        if found_agent is None and base in AGENT_NAMES:
+            found_agent = pid
+        elif found_agent is not None and found_shell is None and base in SHELL_NAMES:
+            found_shell = pid
+            break
+        if not ppid_s.isdigit() or ppid_s in ("0", "1") or int(ppid_s) == pid:
+            break
+        pid = int(ppid_s)
+    return found_agent, found_shell
+
+
+def cmd_close(args: argparse.Namespace) -> None:
+    try:
+        src_dir, main_repo, _ = resolve_repo_context(args.repo or os.getcwd())
+    except RuntimeError as e:
+        die(str(e))
+
+    rc, wt_root, _ = git(src_dir, "rev-parse", "--show-toplevel")
+    if rc != 0 or not wt_root:
+        die(f"Not inside a Git worktree: {src_dir}")
+    wt_root = os.path.realpath(wt_root)
+    if not is_independent_worktree(wt_root, main_repo):
+        die(f"Refusing to remove main repository ({main_repo}).")
+
+    branch, dirty, unpushed = worktree_git_stats(wt_root)
+    if not args.force:
+        if dirty > 0:
+            die(f"Refusing to close: {dirty} uncommitted change(s) in {shorten_home(wt_root)} (pass --force to override).")
+        if unpushed > 0:
+            die(f"Refusing to close: {unpushed} unpushed commit(s) on {branch or 'HEAD'} (pass --force to override).")
+
+    if not args.from_agent:
+        if args.dry_run:
+            print(f"[dry-run] worktree={wt_root} branch={branch or '(detached)'} delete_branch={args.delete_branch}")
+            return
+        fast_remove_worktree(wt_root, main_repo, branch, args.delete_branch, args.force)
+        print(f"Removed worktree: {shorten_home(wt_root)}")
+        return
+
+    agent_pid, shell_pid = find_ancestor_pids()
+    rex_block = os.environ.get("REX_BLOCK", "")
+    rex_session = os.environ.get("REX_SESSION", "")
+    rex_bin = find_rex_bin() or ""
+
+    if args.dry_run:
+        print(f"[dry-run] worktree:      {wt_root}")
+        print(f"[dry-run] main repo:     {main_repo}")
+        print(f"[dry-run] branch:        {branch or '(detached HEAD)'}")
+        print(f"[dry-run] agent pid:     {agent_pid or '<not detected>'}")
+        print(f"[dry-run] shell pid:     {shell_pid or '<not detected>'}")
+        print(f"[dry-run] rex block:     {rex_block or '<none>'}")
+        print(f"[dry-run] dirty/unpush:  {dirty} / {unpushed}")
+        print(f"[dry-run] delete branch: {args.delete_branch}")
+        if not agent_pid:
+            print("[dry-run] WARNING: no ancestor agent process detected; live run will refuse.")
+        return
+
+    if not agent_pid:
+        die("Refusing to close: no ancestor coding agent process detected.")
+
+    log_file = f"/tmp/rex-wt-close-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
+    cleanup_py = r'''
+import os, signal, subprocess, sys, time
+
+wt_root, main_repo, branch, agent_pid_s, shell_pid_s, keep_shell_s, del_branch_s, force_s, rex_bin, rex_session, rex_block = sys.argv[1:12]
+agent_pid = int(agent_pid_s)
+shell_pid = int(shell_pid_s) if shell_pid_s else 0
+keep_shell = keep_shell_s == "1"
+del_branch = del_branch_s == "1"
+force = force_s == "1"
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+time.sleep(1.5)
+if alive(agent_pid):
+    try: os.kill(agent_pid, signal.SIGTERM)
+    except OSError: pass
+    for _ in range(25):
+        if not alive(agent_pid): break
+        time.sleep(0.2)
+    if alive(agent_pid):
+        try: os.kill(agent_pid, signal.SIGHUP)
+        except OSError: pass
+        time.sleep(1.0)
+
+if alive(agent_pid):
+    sys.stderr.write(f"Refusing removal: agent PID {agent_pid} did not exit.\n")
+    sys.exit(1)
+
+os.chdir(main_repo)
+rm_cmd = ["git", "-C", main_repo, "worktree", "remove"] + (["--force"] if force else []) + ["--", wt_root]
+p = subprocess.run(rm_cmd, capture_output=True, text=True)
+if p.returncode != 0:
+    sys.stderr.write(p.stderr or "git worktree remove failed\n")
+    sys.exit(1)
+
+if del_branch and branch:
+    subprocess.run(["git", "-C", main_repo, "branch", "-D" if force else "-d", branch], check=False)
+
+if not keep_shell:
+    if rex_bin and rex_block:
+        close_cmd = [rex_bin, "block", "close"] + (["-s", rex_session] if rex_session else []) + [rex_block]
+        subprocess.run(close_cmd, check=False)
+    elif shell_pid and alive(shell_pid):
+        try: os.kill(shell_pid, signal.SIGHUP)
+        except OSError: pass
+
+print(f"Cleaned up worktree: {wt_root}")
+'''
+    with open(log_file, "ab") as lf:
+        subprocess.Popen(
+            [
+                sys.executable, "-c", cleanup_py,
+                wt_root, main_repo, branch,
+                str(agent_pid), str(shell_pid or ""),
+                "1" if args.keep_shell else "0",
+                "1" if args.delete_branch else "0",
+                "1" if args.force else "0",
+                rex_bin, rex_session, rex_block,
+            ],
+            cwd=main_repo,
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    print(f"Scheduled background exit & cleanup for {shorten_home(wt_root)} (log: {log_file})")
+
+
+def cmd_prune(args: argparse.Namespace) -> None:
+    try:
+        _, main_repo, repo_name = resolve_repo_context(args.repo)
+    except RuntimeError as e:
+        die(str(e))
+
+    wt_root_base = expand_worktree_root(args.worktree_root)
+    wt_parent = os.path.join(wt_root_base, repo_name)
+    pruned_trash: List[str] = []
+
+    if not args.dry_run:
+        git(main_repo, "worktree", "prune")
+
+    if os.path.isdir(wt_parent):
+        for entry in os.listdir(wt_parent):
+            full = os.path.join(wt_parent, entry)
+            if entry.startswith(".deleting-"):
+                pruned_trash.append(full)
+                if not args.dry_run:
+                    shutil.rmtree(full, ignore_errors=True)
+            elif os.path.isdir(full):
+                try:
+                    sub = os.listdir(full)
+                    if not sub or sub == [".DS_Store"]:
+                        pruned_trash.append(full)
+                        if not args.dry_run:
+                            if sub == [".DS_Store"]:
+                                os.remove(os.path.join(full, ".DS_Store"))
+                            os.rmdir(full)
+                except OSError:
+                    pass
+
+    out = {"repo_name": repo_name, "main_repo": main_repo, "dry_run": args.dry_run, "cleaned": pruned_trash}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        print(f"Pruned git worktrees for {repo_name}; cleaned {len(pruned_trash)} leftover directory(ies).")
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    checks: List[Dict[str, Any]] = []
+    failed = 0
+
+    def record(ok: bool, name: str, detail: str) -> None:
+        nonlocal failed
+        if not ok:
+            failed = 1
+        checks.append({"ok": ok, "check": name, "detail": detail})
+        if not args.json:
+            print(f"{'ok' if ok else 'FAIL':<5} {name:<14} {detail}")
+
+    wt_bin = shutil.which("rex-wt")
+    record(bool(wt_bin), "path", f"rex-wt is {wt_bin}" if wt_bin else "rex-wt is not on PATH (add ~/.local/bin)")
+
+    git_bin = shutil.which("git")
+    if git_bin:
+        rc, gv, _ = git(os.getcwd(), "--version")
+        record(rc == 0, "git", gv if rc == 0 else "git failed")
+    else:
+        record(False, "git", "git is not installed")
+
+    rex_bin = find_rex_bin()
+    if rex_bin:
+        try:
+            rv = subprocess.check_output([rex_bin, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0]
+            record(True, "rex", rv)
+        except Exception:
+            record(False, "rex", f"{rex_bin} failed to run")
+    else:
+        record(False, "rex", "rex CLI not found")
+
+    cfg_file = os.environ.get("REX_CONFIG") or os.path.join(
+        os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "rex", "init.lua"
+    )
+    cfg_dir = os.path.dirname(cfg_file)
+    lua_mod = os.path.join(cfg_dir, "rex-worktree", "init.lua")
+    has_req = False
+    if os.path.isfile(cfg_file):
+        with open(cfg_file, "r", encoding="utf-8", errors="ignore") as f:
+            has_req = bool(re.search(r'require\s*\(?\s*["\']rex-worktree["\']', f.read()))
+    record(
+        os.path.isfile(lua_mod) and has_req,
+        "lua",
+        f"loaded via {shorten_home(cfg_file)}" if (os.path.isfile(lua_mod) and has_req) else "rex-worktree Lua module not set up (run ./install.sh)",
+    )
+
+    wt_root = expand_worktree_root(None)
+    record(True, "worktree_root", shorten_home(wt_root))
+
+    if args.json:
+        print(json.dumps({"ok": failed == 0, "checks": checks}, ensure_ascii=False))
+    sys.exit(failed)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="rex-wt", description="Native Git worktree workflow CLI for Rex.")
+    p.add_argument("-v", "--version", action="version", version=f"rex-wt {VERSION}")
+    sub = p.add_subparsers(dest="cmd")
+
+    p_bases = sub.add_parser("bases", help="List candidate base branches for creating a worktree")
+    p_bases.add_argument("--repo", default="", help="Source repository directory (default: cwd)")
+    p_bases.add_argument("--json", action="store_true", help="Output JSON")
+    p_bases.set_defaults(func=cmd_bases)
+
+    p_list = sub.add_parser("list", aliases=["ls"], help="List all worktrees of the current repository")
+    p_list.add_argument("--repo", default="", help="Source repository directory (default: cwd)")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    p_insp = sub.add_parser("inspect", help="Inspect current worktree safety status (dirty, unpushed, main-repo guard)")
+    p_insp.add_argument("--repo", default="", help="Target worktree directory (default: cwd)")
+    p_insp.add_argument("--json", action="store_true", help="Output JSON")
+    p_insp.set_defaults(func=cmd_inspect)
+
+    p_new = sub.add_parser("new", help="Create a new worktree and optionally open a Rex Tab under the project Session")
+    p_new.add_argument("--repo", default="", help="Source repository directory (default: cwd)")
+    p_new.add_argument("--auto", action="store_true", help="Auto-generate a unique two-word codename")
+    p_new.add_argument("--worktree-root", default=None, help="Parent folder for worktrees (default: ~/code/worktrees)")
+    p_new.add_argument("--branch-prefix", default=None, help="Branch prefix when name has no '/' (default: feat/)")
+    p_new.add_argument("--copy", action="append", default=[], help="Comma-separated or repeatable untracked file globs to copy (e.g. .env,.env.local)")
+    p_new.add_argument("--setup-cmd", default="", help="Optional shell command to run inside the new worktree")
+    p_new.add_argument("--no-rex", action="store_true", help="Create worktree only without calling Rex")
+    p_new.add_argument("--json", action="store_true", help="Output JSON")
+    p_new.add_argument("positional", nargs="*", help="[NAME] [BASE_REF] (or [BASE_REF] with --auto)")
+    p_new.set_defaults(func=cmd_new)
+
+    p_rm = sub.add_parser("remove", aliases=["rm"], help="Safely remove a linked worktree (never removes main repo)")
+    p_rm.add_argument("path", nargs="?", default="", help="Worktree path (default: cwd)")
+    p_rm.add_argument("--repo", default="", help="Fallback repo directory")
+    p_rm.add_argument("--fast", action="store_true", help="Atomic rename (<1ms) + detached background rm -rf")
+    p_rm.add_argument("-f", "--force", action="store_true", help="Force removal even with dirty/unpushed changes")
+    p_rm.add_argument("--delete-branch", action="store_true", help="Also delete the worktree's local branch")
+    p_rm.add_argument("-n", "--dry-run", action="store_true", help="Preview without deleting")
+    p_rm.add_argument("--json", action="store_true", help="Output JSON")
+    p_rm.set_defaults(func=cmd_remove)
+
+    p_close = sub.add_parser("close", help="Exit agent/shell and remove the current linked worktree")
+    p_close.add_argument("--repo", default="", help="Worktree directory (default: cwd)")
+    p_close.add_argument("-f", "--force", action="store_true", help="Ignore dirty/unpushed safety checks")
+    p_close.add_argument("--delete-branch", action="store_true", help="Also delete local branch")
+    p_close.add_argument("--keep-shell", action="store_true", help="Keep outer Rex pane / shell open after agent exits")
+    p_close.add_argument("--from-agent", action="store_true", help="Agent self-teardown mode (wait for agent exit then remove)")
+    p_close.add_argument("-n", "--dry-run", action="store_true", help="Preview without exiting or deleting")
+    p_close.set_defaults(func=cmd_close)
+
+    p_prune = sub.add_parser("prune", help="Prune stale git worktree records and leftover background trash directories")
+    p_prune.add_argument("--repo", default="", help="Repository directory (default: cwd)")
+    p_prune.add_argument("--worktree-root", default=None, help="Parent folder for worktrees")
+    p_prune.add_argument("-n", "--dry-run", action="store_true", help="Preview only")
+    p_prune.add_argument("--json", action="store_true", help="Output JSON")
+    p_prune.set_defaults(func=cmd_prune)
+
+    p_doc = sub.add_parser("doctor", help="Check rex-worktree installation and dependencies")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    if not getattr(args, "cmd", None):
+        parser.print_help()
+        sys.exit(0)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
