@@ -8,7 +8,6 @@ Supports:
   - Untracked file copying (e.g. .env, .env.local) & optional setup hooks
   - Bulletproof main-repo protection + dirty/unpushed safety checks
   - Sub-millisecond atomic move + background rm -rf for massive repos (node_modules, etc.)
-  - Agent-initiated /wt-close self-teardown (--from-agent)
   - Stale worktree & background trash pruning
 """
 from __future__ import annotations
@@ -46,8 +45,6 @@ NOUNS = [
     "tulip", "vale", "wren",
 ]
 
-AGENT_NAMES = {"pi", "agy", "claude", "codex", "gemini", "opencode", "copilot", "crush", "vibe"}
-SHELL_NAMES = {"zsh", "bash", "fish", "sh"}
 DEFAULT_WORKTREE_ROOT = os.environ.get("REX_WORKTREE_ROOT", "~/code/worktrees")
 DEFAULT_BRANCH_PREFIX = os.environ.get("REX_WORKTREE_BRANCH_PREFIX", "feat/")
 
@@ -683,152 +680,6 @@ def cmd_remove(args: argparse.Namespace) -> None:
         print(f"Removed worktree: {shorten_home(wt_root)}")
 
 
-def find_ancestor_pids() -> Tuple[Optional[int], Optional[int]]:
-    pid = os.getpid()
-    found_agent: Optional[int] = None
-    found_shell: Optional[int] = None
-    for _ in range(16):
-        try:
-            ppid_s = subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL).strip()
-            comm = subprocess.check_output(["ps", "-o", "comm=", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL).strip()
-        except Exception:
-            break
-        base = os.path.basename(comm.lstrip("-"))
-        if found_agent is None and base in AGENT_NAMES:
-            found_agent = pid
-        elif found_agent is not None and found_shell is None and base in SHELL_NAMES:
-            found_shell = pid
-            break
-        if not ppid_s.isdigit() or ppid_s in ("0", "1") or int(ppid_s) == pid:
-            break
-        pid = int(ppid_s)
-    return found_agent, found_shell
-
-
-def cmd_close(args: argparse.Namespace) -> None:
-    try:
-        src_dir, main_repo, _ = resolve_repo_context(args.repo or os.getcwd())
-    except RuntimeError as e:
-        die(str(e))
-
-    rc, wt_root, _ = git(src_dir, "rev-parse", "--show-toplevel")
-    if rc != 0 or not wt_root:
-        die(f"Not inside a Git worktree: {src_dir}")
-    wt_root = os.path.realpath(wt_root)
-    if not is_independent_worktree(wt_root, main_repo):
-        die(f"Refusing to remove main repository ({main_repo}).")
-
-    branch, dirty, unpushed = worktree_git_stats(wt_root)
-    if not args.force:
-        if dirty > 0:
-            die(f"Refusing to close: {dirty} uncommitted change(s) in {shorten_home(wt_root)} (pass --force to override).")
-        if unpushed > 0:
-            die(f"Refusing to close: {unpushed} unpushed commit(s) on {branch or 'HEAD'} (pass --force to override).")
-
-    if not args.from_agent:
-        if args.dry_run:
-            print(f"[dry-run] worktree={wt_root} branch={branch or '(detached)'} delete_branch={args.delete_branch}")
-            return
-        fast_remove_worktree(wt_root, main_repo, branch, args.delete_branch, args.force)
-        print(f"Removed worktree: {shorten_home(wt_root)}")
-        return
-
-    agent_pid, shell_pid = find_ancestor_pids()
-    rex_block = os.environ.get("REX_BLOCK", "")
-    rex_session = os.environ.get("REX_SESSION", "")
-    rex_bin = find_rex_bin() or ""
-
-    if args.dry_run:
-        print(f"[dry-run] worktree:      {wt_root}")
-        print(f"[dry-run] main repo:     {main_repo}")
-        print(f"[dry-run] branch:        {branch or '(detached HEAD)'}")
-        print(f"[dry-run] agent pid:     {agent_pid or '<not detected>'}")
-        print(f"[dry-run] shell pid:     {shell_pid or '<not detected>'}")
-        print(f"[dry-run] rex block:     {rex_block or '<none>'}")
-        print(f"[dry-run] dirty/unpush:  {dirty} / {unpushed}")
-        print(f"[dry-run] delete branch: {args.delete_branch}")
-        if not agent_pid:
-            print("[dry-run] WARNING: no ancestor agent process detected; live run will refuse.")
-        return
-
-    if not agent_pid:
-        die("Refusing to close: no ancestor coding agent process detected.")
-
-    log_file = f"/tmp/rex-wt-close-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
-    cleanup_py = r'''
-import os, signal, subprocess, sys, time
-
-wt_root, main_repo, branch, agent_pid_s, shell_pid_s, keep_shell_s, del_branch_s, force_s, rex_bin, rex_session, rex_block = sys.argv[1:12]
-agent_pid = int(agent_pid_s)
-shell_pid = int(shell_pid_s) if shell_pid_s else 0
-keep_shell = keep_shell_s == "1"
-del_branch = del_branch_s == "1"
-force = force_s == "1"
-
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-time.sleep(1.5)
-if alive(agent_pid):
-    try: os.kill(agent_pid, signal.SIGTERM)
-    except OSError: pass
-    for _ in range(25):
-        if not alive(agent_pid): break
-        time.sleep(0.2)
-    if alive(agent_pid):
-        try: os.kill(agent_pid, signal.SIGHUP)
-        except OSError: pass
-        time.sleep(1.0)
-
-if alive(agent_pid):
-    sys.stderr.write(f"Refusing removal: agent PID {agent_pid} did not exit.\n")
-    sys.exit(1)
-
-os.chdir(main_repo)
-rm_cmd = ["git", "-C", main_repo, "worktree", "remove"] + (["--force"] if force else []) + ["--", wt_root]
-p = subprocess.run(rm_cmd, capture_output=True, text=True)
-if p.returncode != 0:
-    sys.stderr.write(p.stderr or "git worktree remove failed\n")
-    sys.exit(1)
-
-if del_branch and branch:
-    subprocess.run(["git", "-C", main_repo, "branch", "-D" if force else "-d", branch], check=False)
-
-if not keep_shell:
-    if rex_bin and rex_block:
-        close_cmd = [rex_bin, "block", "close"] + (["-s", rex_session] if rex_session else []) + [rex_block]
-        subprocess.run(close_cmd, check=False)
-    elif shell_pid and alive(shell_pid):
-        try: os.kill(shell_pid, signal.SIGHUP)
-        except OSError: pass
-
-print(f"Cleaned up worktree: {wt_root}")
-'''
-    with open(log_file, "ab") as lf:
-        subprocess.Popen(
-            [
-                sys.executable, "-c", cleanup_py,
-                wt_root, main_repo, branch,
-                str(agent_pid), str(shell_pid or ""),
-                "1" if args.keep_shell else "0",
-                "1" if args.delete_branch else "0",
-                "1" if args.force else "0",
-                rex_bin, rex_session, rex_block,
-            ],
-            cwd=main_repo,
-            stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
-    print(f"Scheduled background exit & cleanup for {shorten_home(wt_root)} (log: {log_file})")
-
-
 def cmd_prune(args: argparse.Namespace) -> None:
     try:
         _, main_repo, repo_name = resolve_repo_context(args.repo)
@@ -964,15 +815,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("-n", "--dry-run", action="store_true", help="Preview without deleting")
     p_rm.add_argument("--json", action="store_true", help="Output JSON")
     p_rm.set_defaults(func=cmd_remove)
-
-    p_close = sub.add_parser("close", help="Exit agent/shell and remove the current linked worktree")
-    p_close.add_argument("--repo", default="", help="Worktree directory (default: cwd)")
-    p_close.add_argument("-f", "--force", action="store_true", help="Ignore dirty/unpushed safety checks")
-    p_close.add_argument("--delete-branch", action="store_true", help="Also delete local branch")
-    p_close.add_argument("--keep-shell", action="store_true", help="Keep outer Rex pane / shell open after agent exits")
-    p_close.add_argument("--from-agent", action="store_true", help="Agent self-teardown mode (wait for agent exit then remove)")
-    p_close.add_argument("-n", "--dry-run", action="store_true", help="Preview without exiting or deleting")
-    p_close.set_defaults(func=cmd_close)
 
     p_prune = sub.add_parser("prune", help="Prune stale git worktree records and leftover background trash directories")
     p_prune.add_argument("--repo", default="", help="Repository directory (default: cwd)")
