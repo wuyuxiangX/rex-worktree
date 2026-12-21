@@ -13,6 +13,7 @@ rex-wt inspect [--repo DIR] [--json]            # check main-repo guard, dirty f
 rex-wt remove [PATH] [--fast] [--delete-branch] # safely remove a linked worktree (never deletes main repo)
 rex-wt prune [--repo DIR] [--dry-run] [--json]  # prune stale git metadata and leftover .deleting-* trash
 rex-wt doctor [--json]                          # verify git, rex, rex-wt, and Lua plugin setup
+rex-wt update [--check] [--force]               # update rex-worktree from GitHub
 ```
 
 ## Safety rules

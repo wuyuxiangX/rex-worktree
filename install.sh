@@ -34,7 +34,9 @@ fi
 if [ -z "$here" ]; then
   if [ -d "$src_dir/.git" ]; then
     echo "updating source in $src_dir"
-    git -C "$src_dir" pull --ff-only >/dev/null 2>&1 || true
+    (git -C "$src_dir" fetch --depth 1 origin HEAD >/dev/null 2>&1 &&
+      git -C "$src_dir" reset --hard FETCH_HEAD >/dev/null 2>&1) ||
+      fail "failed to update $src_dir. Check your network connection or remove $src_dir and retry."
   else
     echo "cloning $repo into $src_dir"
     mkdir -p "$(dirname "$src_dir")"

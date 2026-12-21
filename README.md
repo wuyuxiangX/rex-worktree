@@ -33,7 +33,7 @@ Requires `git`, `python3`, and [Rex](https://www.superlogical.com/rex/docs/insta
 curl -fsSL https://raw.githubusercontent.com/wuyuxiangX/rex-worktree/main/install.sh | sh
 ```
 
-*(Re-run to update; uninstall anytime with `~/.local/share/rex-worktree/uninstall.sh`.)*
+*(Update anytime with `rex-wt update` (or `rex-wt update --check`); uninstall anytime with `~/.local/share/rex-worktree/uninstall.sh`.)*
 
 ## Shortcuts
 
@@ -71,6 +71,7 @@ rex-wt inspect                         # check main-repo guard, dirty & unpushed
 rex-wt remove --fast --delete-branch   # sub-ms move + background delete
 rex-wt prune                           # git worktree prune + clean .deleting-* trash
 rex-wt doctor                          # verify setup
+rex-wt update                          # update to the latest version (--check to inspect)
 ```
 
 ## Rex Plugin Suite

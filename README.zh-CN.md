@@ -33,7 +33,7 @@
 curl -fsSL https://raw.githubusercontent.com/wuyuxiangX/rex-worktree/main/install.sh | sh
 ```
 
-*（重新执行同一命令即可升级；卸载运行 `~/.local/share/rex-worktree/uninstall.sh`。）*
+*（后续直接运行 `rex-wt update` 即可升级，或 `rex-wt update --check` 检查更新；卸载运行 `~/.local/share/rex-worktree/uninstall.sh`。）*
 
 ## 快捷键
 
@@ -71,6 +71,7 @@ rex-wt inspect                         # 检查主仓防呆、未提交与未推
 rex-wt remove --fast --delete-branch   # <1ms 原子移出 + 后台删除 + 删本地分支
 rex-wt prune                           # 清理失效 worktree 与残留 .deleting-*
 rex-wt doctor                          # 环境自检
+rex-wt update                          # 一键更新到最新版本（加 --check 仅检查）
 ```
 
 ## Rex 插件三件套
