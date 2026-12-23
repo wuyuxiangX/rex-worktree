@@ -108,6 +108,13 @@ local function make_strings(is_zh)
       tag_dirty = function(n) return n .. " 处改动" end,
       tag_unpushed = function(n) return n .. " 未推送" end,
       tag_prunable = "已失效",
+      remote_missing = function(host)
+        return string.format("远端主机「%s」尚未安装或升级 rex-worktree v0.1.3+", tostring(host))
+      end,
+      remote_missing_hint = "请先在远端主机执行 rex-wt update（或运行一键安装脚本）",
+      remote_err = function(host)
+        return string.format("调用远端主机「%s」失败", tostring(host))
+      end,
     }
   end
   return {
@@ -163,12 +170,47 @@ local function make_strings(is_zh)
     tag_dirty = function(n) return n .. " dirty" end,
     tag_unpushed = function(n) return n .. " unpushed" end,
     tag_prunable = "stale",
+    remote_missing = function(host)
+      return string.format("Remote host %q needs rex-worktree v0.1.3+", tostring(host))
+    end,
+    remote_missing_hint = "Run `rex-wt update` (or the 1-line installer) on that remote host first.",
+    remote_err = function(host)
+      return string.format("Remote rex-worktree call failed on %q", tostring(host))
+    end,
   }
 end
 
-local function block_cwd(block_id)
+local function remote_server(ctx)
+  if ctx and type(ctx.server) == "string" and ctx.server ~= "" and type(rex.server) == "function" then
+    local ok, srv = pcall(rex.server, ctx.server)
+    if ok and type(srv) == "table" then return srv end
+  end
+  return nil
+end
+
+local function api_call(ctx, method, params)
+  local srv = remote_server(ctx)
+  if srv then
+    if params ~= nil then return srv.call(method, params) end
+    return srv.call(method)
+  end
+  if params ~= nil then return rex.call(method, params) end
+  return rex.call(method)
+end
+
+local function block_call(ctx, creator, method, params)
+  local srv = remote_server(ctx)
+  if srv and srv.block and srv.block.call then
+    return srv.block.call(creator, method, params)
+  end
+  return rex.block.call(creator, method, params)
+end
+
+local function block_cwd(ctx, session_id, block_id)
   if not block_id or block_id == "" then return nil end
-  local ok, proc = pcall(rex.block.call, TERMINAL, "process", { block_id = block_id })
+  local req = { block_id = block_id }
+  if session_id and session_id ~= "" then req.session_id = session_id end
+  local ok, proc = pcall(block_call, ctx, TERMINAL, "process", req)
   if ok and type(proc) == "table" then
     if type(proc.foreground) == "table" and proc.foreground.cwd and proc.foreground.cwd ~= "" then
       return proc.foreground.cwd
@@ -180,7 +222,7 @@ local function block_cwd(block_id)
     end
     if proc.home and proc.home ~= "" then return proc.home end
   end
-  local ok2, pwd = pcall(rex.block.call, TERMINAL, "pwd", { block_id = block_id })
+  local ok2, pwd = pcall(block_call, ctx, TERMINAL, "pwd", req)
   if ok2 and type(pwd) == "table" and pwd.path and pwd.path ~= "" then
     return pwd.path
   end
@@ -188,11 +230,16 @@ local function block_cwd(block_id)
 end
 
 local function current_cwd(ctx)
-  return (ctx and block_cwd(ctx.block_id)) or HOME
+  return (ctx and block_cwd(ctx, ctx.session_id, ctx.block_id)) or HOME
 end
 
 local function active_window_id(ctx)
-  local ok, view = pcall(rex.session.view, {})
+  local ok, view
+  if ctx and ctx.session_id and ctx.session_id ~= "" then
+    ok, view = pcall(api_call, ctx, "session.view", { session_id = ctx.session_id })
+  else
+    ok, view = pcall(rex.session.view, {})
+  end
   if not ok or type(view) ~= "table" or type(view.windows) ~= "table" then return nil end
   local wid = view.active_window_id
   if ctx and ctx.block_id then
@@ -209,8 +256,8 @@ local function active_window_id(ctx)
   return wid
 end
 
-local function find_project_session(project_label)
-  local ok, slist = pcall(rex.call, "session.list")
+local function find_project_session(ctx, project_label)
+  local ok, slist = pcall(api_call, ctx, "session.list")
   if ok and type(slist) == "table" and type(slist.sessions) == "table" then
     for _, s in ipairs(slist.sessions) do
       if s.label == project_label then
@@ -227,10 +274,10 @@ local function path_matches_worktree(cwd, wt_path)
   return cwd:sub(1, #wt_path + 1) == (wt_path .. "/")
 end
 
-local function map_open_tabs_by_path(session_id)
+local function map_open_tabs_by_path(ctx, session_id)
   local tabs = {}
   if not session_id then return tabs end
-  local ok, view = pcall(rex.call, "session.view", { session_id = session_id })
+  local ok, view = pcall(api_call, ctx, "session.view", { session_id = session_id })
   if not ok or type(view) ~= "table" or type(view.windows) ~= "table" then return tabs end
   for _, w in ipairs(view.windows) do
     local wid = w.window_id
@@ -238,7 +285,7 @@ local function map_open_tabs_by_path(session_id)
     for _, layer in ipairs(w.layers or {}) do
       if layer.kind == "tiled" then
         for _, b in ipairs(layer.blocks or {}) do
-          local c = block_cwd(b.block_id)
+          local c = block_cwd(ctx, session_id, b.block_id)
           if c then
             found_cwd = c
             break
@@ -252,6 +299,17 @@ local function map_open_tabs_by_path(session_id)
     end
   end
   return tabs
+end
+
+local function close_window(ctx, win_id, undoable)
+  if not win_id or win_id == "" then return end
+  if ctx and ctx.session_id and ctx.session_id ~= "" then
+    local req = { session_id = ctx.session_id, window_id = win_id }
+    if undoable then req.undoable = true end
+    api_call(ctx, "session.close_window", req)
+  else
+    rex.session.close_window{ window_id = win_id, undoable = undoable }
+  end
 end
 
 local function select_session_window(ctx, session_id, window_id)
@@ -314,10 +372,130 @@ function M.setup(opts)
     return decoded, nil
   end
 
-  local function open_or_focus_tab(ctx, project_label, tab_label, wt_path)
-    local target_sid = find_project_session(project_label)
+  local function exec_local_op(op, params)
+    params = params or {}
+    local argv
+    local timeout_sec = 20
+
+    if op == "bases" then
+      argv = { CLI, "bases", "--repo", params.repo or HOME, "--json" }
+    elseif op == "list" then
+      argv = { CLI, "list", "--repo", params.repo or HOME, "--json" }
+    elseif op == "inspect" then
+      argv = { CLI, "inspect", "--repo", params.repo or HOME, "--json" }
+      timeout_sec = 15
+    elseif op == "new" then
+      argv = {
+        CLI, "new",
+        "--repo", params.repo or HOME,
+        "--worktree-root", cfg.worktree_root,
+        "--branch-prefix", cfg.branch_prefix,
+        "--no-rex",
+        "--json",
+      }
+      if type(cfg.copy_files) == "table" and #cfg.copy_files > 0 then
+        table.insert(argv, "--copy")
+        table.insert(argv, table.concat(cfg.copy_files, ","))
+      end
+      if type(cfg.setup_cmd) == "string" and cfg.setup_cmd ~= "" then
+        table.insert(argv, "--setup-cmd")
+        table.insert(argv, cfg.setup_cmd)
+      end
+      local name = params.name
+      local base_ref = params.base
+      if name and name ~= "" then
+        table.insert(argv, name)
+        if base_ref and base_ref ~= "" then table.insert(argv, base_ref) end
+      else
+        table.insert(argv, "--auto")
+        if base_ref and base_ref ~= "" then table.insert(argv, base_ref) end
+      end
+      timeout_sec = 90
+    elseif op == "remove" then
+      argv = { CLI, "remove", "--fast", "--json" }
+      if params.force then table.insert(argv, "--force") end
+      if params.delete_branch then table.insert(argv, "--delete-branch") end
+      table.insert(argv, params.path or params.repo or HOME)
+      timeout_sec = 15
+    elseif op == "prune" then
+      argv = { CLI, "prune", "--repo", params.repo or HOME, "--worktree-root", cfg.worktree_root, "--json" }
+    else
+      return nil, "unsupported worktree_exec op: " .. tostring(op), nil
+    end
+
+    local data, err = run_json(argv, timeout_sec)
+    if not data then return nil, err, nil end
+    return data, nil, cfg.open_command
+  end
+
+  local function run_wt_op(ctx, op, params)
+    local srv = remote_server(ctx)
+    if not srv then
+      return exec_local_op(op, params)
+    end
+    local rpc_args = { op = op }
+    if type(params) == "table" then
+      for _, k in ipairs({ "repo", "path", "base", "name", "force", "delete_branch" }) do
+        if params[k] ~= nil then rpc_args[k] = params[k] end
+      end
+    end
+    local resp, err = srv.call("client.action", {
+      action = "worktree_exec",
+      args = rpc_args,
+      origin = "api",
+    })
+    if not resp then
+      local msg = tostring(err or S.unknown_err)
+      if msg:find("not_found") or msg:find("defines no action") then
+        return nil, S.remote_missing(ctx.server) .. " — " .. S.remote_missing_hint, nil
+      end
+      return nil, S.remote_err(ctx.server) .. ": " .. msg, nil
+    end
+    local res = type(resp) == "table" and resp.result or nil
+    if type(res) ~= "table" then
+      return nil, S.remote_err(ctx.server) .. ": empty response", nil
+    end
+    if not res.ok then
+      return nil, tostring(res.error or S.unknown_err), nil
+    end
+    return res.data, nil, res.open_command
+  end
+
+  -- Internal fast non-interactive RPC endpoint invoked when a remote Rex desktop client
+  -- manages worktrees on this host (keeps rex.ui.pick on the caller with zero 10s RPC timeout).
+  rex.action{
+    name = "worktree_exec",
+    title = "Worktree: Remote CLI Helper",
+    description = "Internal non-interactive rex-wt helper used when a remote Rex client manages worktrees on this host.",
+    args = {
+      op = "string",
+      repo = "string?",
+      path = "string?",
+      base = "string?",
+      name = "string?",
+      force = "boolean?",
+      delete_branch = "boolean?",
+    },
+    run = function(_ctx, args)
+      if type(args) ~= "table" or type(args.op) ~= "string" then
+        return { ok = false, error = "missing op" }
+      end
+      local data, err, open_cmd = exec_local_op(args.op, args)
+      if not data then
+        return { ok = false, error = tostring(err or S.unknown_err) }
+      end
+      local out = { ok = true, data = data }
+      if type(open_cmd) == "table" and #open_cmd > 0 then
+        out.open_command = open_cmd
+      end
+      return out
+    end,
+  }
+
+  local function open_or_focus_tab(ctx, project_label, tab_label, wt_path, open_cmd)
+    local target_sid = find_project_session(ctx, project_label)
     if target_sid then
-      local open_tabs = map_open_tabs_by_path(target_sid)
+      local open_tabs = map_open_tabs_by_path(ctx, target_sid)
       for _, t in ipairs(open_tabs) do
         if path_matches_worktree(t.cwd, wt_path) then
           select_session_window(ctx, target_sid, t.window_id)
@@ -327,8 +505,12 @@ function M.setup(opts)
     end
 
     local block_opts = { cwd = wt_path }
-    if type(cfg.open_command) == "table" and #cfg.open_command > 0 then
-      block_opts.command = cfg.open_command
+    local cmd_to_run = open_cmd
+    if cmd_to_run == nil and not remote_server(ctx) then
+      cmd_to_run = cfg.open_command
+    end
+    if type(cmd_to_run) == "table" and #cmd_to_run > 0 then
+      block_opts.command = cmd_to_run
     end
     local tab_layout = rex.layout.block{
       flavor = SHELL_FLAVOR,
@@ -336,7 +518,7 @@ function M.setup(opts)
     }
 
     if target_sid then
-      local win, werr = rex.call("session.new_window", {
+      local win, werr = api_call(ctx, "session.new_window", {
         session_id = target_sid,
         window_label = tab_label,
         focus = true,
@@ -350,7 +532,7 @@ function M.setup(opts)
       return target_sid, win.window_id, false
     end
 
-    local created, cerr = rex.call("session.create", {
+    local created, cerr = api_call(ctx, "session.create", {
       label = project_label,
       initial_windows = {
         {
@@ -369,9 +551,9 @@ function M.setup(opts)
 
   local function run_new_worktree(ctx, args)
     local cwd = current_cwd(ctx)
-    log_wt("NEW_START cwd=" .. tostring(cwd))
+    log_wt("NEW_START server=" .. tostring(ctx and ctx.server or "local") .. " cwd=" .. tostring(cwd))
 
-    local meta, meta_err = run_json({ CLI, "bases", "--repo", cwd, "--json" }, 20)
+    local meta, meta_err = run_wt_op(ctx, "bases", { repo = cwd })
     if not meta or type(meta.bases) ~= "table" or #meta.bases == 0 then
       show_err(S.git_err_title, meta_err or S.no_bases)
       return nil
@@ -387,36 +569,12 @@ function M.setup(opts)
       if not base_ref or base_ref == "" then return nil end
     end
 
-    local argv = {
-      CLI, "new",
-      "--repo", cwd,
-      "--worktree-root", cfg.worktree_root,
-      "--branch-prefix", cfg.branch_prefix,
-      "--no-rex",
-      "--json",
-    }
-    if type(cfg.copy_files) == "table" and #cfg.copy_files > 0 then
-      table.insert(argv, "--copy")
-      table.insert(argv, table.concat(cfg.copy_files, ","))
-    end
-    if type(cfg.setup_cmd) == "string" and cfg.setup_cmd ~= "" then
-      table.insert(argv, "--setup-cmd")
-      table.insert(argv, cfg.setup_cmd)
-    end
-
     local name = args and args.name or nil
-    if name and name ~= "" then
-      table.insert(argv, name)
-      table.insert(argv, base_ref)
-    elseif cfg.auto_name then
-      table.insert(argv, "--auto")
-      table.insert(argv, base_ref)
-    else
-      table.insert(argv, "--auto")
-      table.insert(argv, base_ref)
-    end
-
-    local info, create_err = run_json(argv, 90)
+    local info, create_err, open_cmd = run_wt_op(ctx, "new", {
+      repo = cwd,
+      base = base_ref,
+      name = (name and name ~= "") and name or nil,
+    })
     if not info or not info.wt_path then
       show_err(S.create_err_title, create_err or S.parse_create_err)
       return nil
@@ -424,7 +582,7 @@ function M.setup(opts)
 
     local project_label = info.session_label or info.repo_name
     local tab_label = info.window_label or info.slug
-    local sid, wid = open_or_focus_tab(ctx, project_label, tab_label, info.wt_path)
+    local sid, wid = open_or_focus_tab(ctx, project_label, tab_label, info.wt_path, open_cmd)
     if not sid then return nil end
 
     log_wt("NEW_OK session=" .. tostring(project_label) .. " tab=" .. tostring(tab_label) .. " path=" .. tostring(info.wt_path))
@@ -460,9 +618,9 @@ function M.setup(opts)
     run = function(ctx, args)
       local cwd = current_cwd(ctx)
       local win_id = active_window_id(ctx)
-      log_wt("CLOSE_START cwd=" .. tostring(cwd))
+      log_wt("CLOSE_START server=" .. tostring(ctx and ctx.server or "local") .. " cwd=" .. tostring(cwd))
 
-      local info, insp_err = run_json({ CLI, "inspect", "--repo", cwd, "--json" }, 15)
+      local info, insp_err = run_wt_op(ctx, "inspect", { repo = cwd })
       if not info then
         show_err(S.inspect_err, insp_err)
         return nil
@@ -506,30 +664,22 @@ function M.setup(opts)
       end
 
       if choice == "close_tab_only" then
-        if win_id then
-          rex.session.close_window{ window_id = win_id, undoable = true }
-        end
+        close_window(ctx, win_id, true)
         return { action = "close_tab_only", window_id = win_id }
       end
 
-      local rm_argv = { CLI, "remove", "--fast", "--json", info.wt_root }
-      if choice == "force_delete_wt" or choice == "force_delete_all" then
-        table.insert(rm_argv, "--force")
-      end
-      if choice == "delete_all" or choice == "force_delete_all" then
-        table.insert(rm_argv, "--delete-branch")
-      end
-
-      local rm_out, rm_err = run_json(rm_argv, 15)
+      local rm_out, rm_err = run_wt_op(ctx, "remove", {
+        path = info.wt_root,
+        force = (choice == "force_delete_wt" or choice == "force_delete_all"),
+        delete_branch = (choice == "delete_all" or choice == "force_delete_all"),
+      })
       if not rm_out then
         show_err(S.remove_err, rm_err)
         return nil
       end
 
       log_wt("CLOSE_OK wt=" .. tostring(info.wt_root) .. " choice=" .. tostring(choice))
-      if win_id then
-        rex.session.close_window{ window_id = win_id }
-      end
+      close_window(ctx, win_id, false)
       return {
         action = choice,
         wt_root = info.wt_root,
@@ -548,15 +698,15 @@ function M.setup(opts)
     keywords = "git worktree switch list pick prune manage tab",
     run = function(ctx)
       local cwd = current_cwd(ctx)
-      local data, err = run_json({ CLI, "list", "--repo", cwd, "--json" }, 20)
+      local data, err, open_cmd = run_wt_op(ctx, "list", { repo = cwd })
       if not data or type(data.worktrees) ~= "table" then
         show_err(S.switch_err, err)
         return nil
       end
 
       local repo_name = data.repo_name or "repo"
-      local project_sid = find_project_session(repo_name)
-      local open_tabs = map_open_tabs_by_path(project_sid)
+      local project_sid = find_project_session(ctx, repo_name)
+      local open_tabs = map_open_tabs_by_path(ctx, project_sid)
 
       local items = {}
       local by_path = {}
@@ -601,7 +751,7 @@ function M.setup(opts)
         return run_new_worktree(ctx, {})
       end
       if chosen == "__prune__" then
-        local pr, perr = run_json({ CLI, "prune", "--repo", cwd, "--worktree-root", cfg.worktree_root, "--json" }, 20)
+        local pr, perr = run_wt_op(ctx, "prune", { repo = cwd })
         if not pr then
           show_err(S.switch_err, perr)
           return nil
@@ -618,7 +768,7 @@ function M.setup(opts)
         select_session_window(ctx, project_sid, entry.window_id)
         return { session_id = project_sid, window_id = entry.window_id, path = path, reused = true }
       end
-      local sid, wid = open_or_focus_tab(ctx, repo_name, entry.wt.slug, path)
+      local sid, wid = open_or_focus_tab(ctx, repo_name, entry.wt.slug, path, open_cmd)
       return { session_id = sid, window_id = wid, path = path, reused = false }
     end,
   }

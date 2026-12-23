@@ -23,6 +23,7 @@
 - **大仓库 `<1ms` 安全秒删** — `Ctrl+Cmd+W` 双重防呆**绝不删主仓库**；有未提交或未推送改动时自动把「取消」置顶；删包含 `node_modules` 的超大仓库时，先 `<1ms` 原子 `rename` 移出 + `prune` + 立刻关 Tab，再后台异步 `rm -rf`，绝不卡死超时。
 - **单面板切换 / 巡检 / 清理** — `Ctrl+Cmd+P` 一键查看当前项目所有 Worktree（实时标出「已开 Tab / 仅磁盘 / 未提交 / 未推送」），回车直跳已有 Tab 不重复开页，顺手一键 `prune` 过期目录。
 - **自动带 `.env` 与初始化钩子** — 新建 Worktree 时自动从主仓库复制 `.env` / `.env.local` 等未追踪配置，支持可选的初始化脚本与启动命令。
+- **跨机远程宿主机无缝操作** — 在一台 Mac（或 iPad/iPhone）上远程连接另一台 Mac / Linux Rex Server 时，直接按 `Ctrl+Cmd+N / W / P` 即可在目标宿主机上新建、切换、删除 Worktree（交互面板留在当前端无超时，底层 `rex-wt` 自动代理到目标宿主机执行）。
 - **零编译、跨平台** — 纯 Rex Lua + Python 3 标准库 CLI（`rex-wt`），macOS 与 Linux 开箱即用。
 
 ## 一键安装

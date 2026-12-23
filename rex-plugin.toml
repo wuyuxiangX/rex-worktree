@@ -1,6 +1,6 @@
 id = "wuyuxiangX.rex-worktree"
 name = "rex-worktree"
-version = "0.1.2"
+version = "0.1.3"
 description = "Native Git worktree workflow for Rex terminal — 1 Repo = 1 Session, 1 Worktree = 1 Tab, instant safe removal for huge repos, and .env copy hooks."
 license = "MIT"
 config = "lua/init.lua"

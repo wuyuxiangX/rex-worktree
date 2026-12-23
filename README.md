@@ -23,6 +23,7 @@ Running parallel coding agents in Git worktrees shouldn't require a separate TUI
 - **Sub-millisecond safe removal for huge repos** — `Ctrl-Cmd-W` refuses to ever delete the main repository, surfaces dirty/unpushed counts first (putting Cancel on top when risky), and atomically moves large worktrees (`node_modules`, 17k+ files) aside in `<1ms` before removing them asynchronously in the background.
 - **Switch, inspect & prune from one picker** — `Ctrl-Cmd-P` lists every worktree of the current repo with live `open tab` / `disk only` / `dirty` / `unpushed` badges, jumps to existing tabs without duplicates, and cleans stale entries.
 - **`.env` copy & setup hooks** — Automatically copies untracked `.env` / `.env.local` files from your main repo into every new worktree, with optional setup/startup commands.
+- **Cross-host remote servers** — Use `Ctrl-Cmd-N / W / P` from one Mac (or iPad/iPhone) to create, switch, and remove worktrees on another remote Mac or Linux Rex Server seamlessly (`rex.ui.pick` stays local with zero timeout while `rex-wt` runs on the session's host).
 - **Zero compile step** — Pure Rex Lua + standard-library Python 3 CLI (`rex-wt`), works on both macOS and Linux.
 
 ## Install
