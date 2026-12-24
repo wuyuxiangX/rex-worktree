@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 DEFAULT_REPO = "wuyuxiangX/rex-worktree"
 
 ADJECTIVES = [

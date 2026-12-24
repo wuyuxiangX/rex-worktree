@@ -312,11 +312,84 @@ local function close_window(ctx, win_id, undoable)
   end
 end
 
+local function find_remote_app_client_id(ctx, srv)
+  local local_label, local_platform
+  if ctx and ctx.client_id then
+    local ok, res = pcall(rex.call, "client.inspect", { client_id = ctx.client_id })
+    if ok and type(res) == "table" then
+      local c = type(res.client) == "table" and res.client or res
+      local info = type(c.info) == "table" and c.info or c
+      if type(info.label) == "string" and info.label ~= "" then local_label = info.label end
+      if type(info.platform) == "string" and info.platform ~= "" then local_platform = info.platform end
+    end
+  end
+
+  local ok, listed = pcall(srv.call, "client.list", {})
+  if not ok or type(listed) ~= "table" then return nil end
+  local clients = listed.clients or listed
+  if type(clients) ~= "table" then return nil end
+
+  local fallback = nil
+  local non_unix_apps = 0
+  for _, c in ipairs(clients) do
+    if type(c) == "table" and c.connection_state == "connected" and type(c.info) == "table" and c.info.kind == "app" then
+      local transport = type(c.principal) == "table" and c.principal.transport or ""
+      if local_label and c.info.label == local_label
+        and (not local_platform or c.info.platform == local_platform) then
+        return c.client_id
+      end
+      if transport ~= "unix" then
+        non_unix_apps = non_unix_apps + 1
+        fallback = c.client_id
+      end
+    end
+  end
+  if non_unix_apps == 1 then
+    return fallback
+  end
+  return nil
+end
+
 local function select_session_window(ctx, session_id, window_id)
-  if ctx and ctx.client_id and session_id then
+  if not (ctx and session_id and session_id ~= "") then return end
+  local srv = remote_server(ctx)
+  if not srv then
+    if ctx.client_id then
+      local sel = { session_id = session_id }
+      if window_id then sel.window_id = window_id end
+      rex.client.queue("session.select", sel)
+    end
+    return
+  end
+
+  -- Cross-host remote session: never call local rex.client.queue("session.select", ...),
+  -- which attributes the remote session_id to the local server and triggers
+  -- "Action failed: Go to Session could not be completed. session ... was not found on this server".
+  if window_id and window_id ~= "" then
+    pcall(srv.call, "session.focus_window", {
+      session_id = session_id,
+      window_id = window_id,
+    })
+  end
+
+  -- Already viewing this remote session: focus_window / new_window(focus=true) is enough.
+  if ctx.session_id == session_id then
+    return
+  end
+
+  -- Cross-session jump or newly created session on the remote host: ask the remote server
+  -- to run session.select on our matching desktop app client connection.
+  local remote_cid = find_remote_app_client_id(ctx, srv)
+  if remote_cid then
     local sel = { session_id = session_id }
-    if window_id then sel.window_id = window_id end
-    rex.client.queue("session.select", sel)
+    if window_id and window_id ~= "" then sel.window_id = window_id end
+    pcall(srv.call, "client.perform", {
+      client_id = remote_cid,
+      action = "session.select",
+      args = sel,
+      origin = "lua",
+      timeout_ms = 2000,
+    })
   end
 end
 
