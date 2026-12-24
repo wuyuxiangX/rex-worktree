@@ -229,18 +229,28 @@ local function block_cwd(ctx, session_id, block_id)
   return nil
 end
 
-local function current_cwd(ctx)
-  return (ctx and block_cwd(ctx, ctx.session_id, ctx.block_id)) or HOME
+local function get_session_view(ctx, session_id)
+  if session_id and session_id ~= "" then
+    local ok, view = pcall(api_call, ctx, "session.view", { session_id = session_id })
+    if ok and type(view) == "table" and type(view.windows) == "table" then
+      return view
+    end
+    local ok2, attached = pcall(api_call, ctx, "session.attach", { session_id = session_id })
+    if ok2 and type(attached) == "table" and type(attached.view) == "table" then
+      return attached.view
+    end
+    return nil
+  end
+  local ok, view = pcall(rex.session.view, {})
+  if ok and type(view) == "table" and type(view.windows) == "table" then
+    return view
+  end
+  return nil
 end
 
 local function active_window_id(ctx)
-  local ok, view
-  if ctx and ctx.session_id and ctx.session_id ~= "" then
-    ok, view = pcall(api_call, ctx, "session.view", { session_id = ctx.session_id })
-  else
-    ok, view = pcall(rex.session.view, {})
-  end
-  if not ok or type(view) ~= "table" or type(view.windows) ~= "table" then return nil end
+  local view = get_session_view(ctx, ctx and ctx.session_id or nil)
+  if type(view) ~= "table" or type(view.windows) ~= "table" then return nil end
   local wid = view.active_window_id
   if ctx and ctx.block_id then
     for _, w in ipairs(view.windows) do
@@ -254,6 +264,37 @@ local function active_window_id(ctx)
     end
   end
   return wid
+end
+
+local function current_cwd(ctx)
+  local cwd = ctx and block_cwd(ctx, ctx.session_id, ctx.block_id) or nil
+  if cwd and cwd ~= "" and cwd ~= "/" then
+    return cwd
+  end
+  -- If focused pane is a helper/preview pane (e.g. RexStage with cwd "/"), check sibling panes in the same tab.
+  if ctx and ctx.session_id and ctx.session_id ~= "" then
+    local view = get_session_view(ctx, ctx.session_id)
+    local target_wid = active_window_id(ctx)
+    if type(view) == "table" and type(view.windows) == "table" then
+      for _, w in ipairs(view.windows) do
+        if not target_wid or w.window_id == target_wid then
+          for _, layer in ipairs(w.layers or {}) do
+            if layer.kind == "tiled" then
+              for _, b in ipairs(layer.blocks or {}) do
+                if b.block_id ~= ctx.block_id then
+                  local c = block_cwd(ctx, ctx.session_id, b.block_id)
+                  if c and c ~= "" and c ~= "/" then
+                    return c
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return cwd or HOME
 end
 
 local function find_project_session(ctx, project_label)
@@ -274,42 +315,58 @@ local function path_matches_worktree(cwd, wt_path)
   return cwd:sub(1, #wt_path + 1) == (wt_path .. "/")
 end
 
+local function tab_matches_worktree(tab, wt_path)
+  if type(tab) ~= "table" then return false end
+  if type(tab.cwds) == "table" then
+    for _, c in ipairs(tab.cwds) do
+      if path_matches_worktree(c, wt_path) then return true end
+    end
+  end
+  return path_matches_worktree(tab.cwd, wt_path)
+end
+
 local function map_open_tabs_by_path(ctx, session_id)
   local tabs = {}
   if not session_id then return tabs end
-  local ok, view = pcall(api_call, ctx, "session.view", { session_id = session_id })
-  if not ok or type(view) ~= "table" or type(view.windows) ~= "table" then return tabs end
+  local view = get_session_view(ctx, session_id)
+  if type(view) ~= "table" or type(view.windows) ~= "table" then return tabs end
   for _, w in ipairs(view.windows) do
     local wid = w.window_id
-    local found_cwd = nil
+    local cwds = {}
+    local primary_cwd = nil
     for _, layer in ipairs(w.layers or {}) do
-      if layer.kind == "tiled" then
-        for _, b in ipairs(layer.blocks or {}) do
-          local c = block_cwd(ctx, session_id, b.block_id)
-          if c then
-            found_cwd = c
-            break
+      for _, b in ipairs(layer.blocks or {}) do
+        local c = block_cwd(ctx, session_id, b.block_id)
+        if c and c ~= "" then
+          table.insert(cwds, c)
+          if not primary_cwd or (primary_cwd == "/" and c ~= "/") then
+            primary_cwd = c
           end
         end
       end
-      if found_cwd then break end
     end
-    if wid and found_cwd then
-      table.insert(tabs, { window_id = wid, cwd = found_cwd, label = w.label or "" })
+    if wid and #cwds > 0 then
+      table.insert(tabs, { window_id = wid, cwd = primary_cwd, cwds = cwds, label = w.label or "" })
     end
   end
   return tabs
 end
 
-local function close_window(ctx, win_id, undoable)
-  if not win_id or win_id == "" then return end
-  if ctx and ctx.session_id and ctx.session_id ~= "" then
-    local req = { session_id = ctx.session_id, window_id = win_id }
+local function close_window_local(session_id, win_id, undoable)
+  if session_id and session_id ~= "" then
+    local req = { session_id = session_id }
+    if win_id and win_id ~= "" then req.window_id = win_id end
     if undoable then req.undoable = true end
-    api_call(ctx, "session.close_window", req)
-  else
-    rex.session.close_window{ window_id = win_id, undoable = undoable }
+    local ok, res, err = pcall(rex.call, "session.close_window", req)
+    if not ok then return false, tostring(res) end
+    if res == nil then return false, tostring(err or "session.close_window returned nil") end
+    return true, nil
   end
+  if not win_id or win_id == "" then return false, "missing session_id and window_id" end
+  local ok, res, err = pcall(rex.session.close_window, { window_id = win_id, undoable = undoable })
+  if not ok then return false, tostring(res) end
+  if res == nil and err ~= nil then return false, tostring(err) end
+  return true, nil
 end
 
 local function find_remote_app_client_id(ctx, srv)
@@ -504,11 +561,16 @@ function M.setup(opts)
   local function run_wt_op(ctx, op, params)
     local srv = remote_server(ctx)
     if not srv then
+      if op == "close_window" then
+        local ok, cerr = close_window_local(params and params.session_id, params and params.window_id, params and params.undoable)
+        if not ok then return nil, cerr, nil end
+        return { closed = true }, nil, nil
+      end
       return exec_local_op(op, params)
     end
     local rpc_args = { op = op }
     if type(params) == "table" then
-      for _, k in ipairs({ "repo", "path", "base", "name", "force", "delete_branch" }) do
+      for _, k in ipairs({ "repo", "path", "base", "name", "force", "delete_branch", "session_id", "window_id", "undoable" }) do
         if params[k] ~= nil then rpc_args[k] = params[k] end
       end
     end
@@ -534,6 +596,84 @@ function M.setup(opts)
     return res.data, nil, res.open_command
   end
 
+  local function close_target_window(ctx, session_id, win_id, undoable)
+    local sid = (session_id and session_id ~= "") and session_id or (ctx and ctx.session_id or "")
+    local srv = remote_server(ctx)
+    if not srv then
+      local ok, cerr = close_window_local(sid, win_id, undoable)
+      log_wt("CLOSE_WIN local sid=" .. tostring(sid) .. " wid=" .. tostring(win_id) .. " ok=" .. tostring(ok) .. (cerr and (" err=" .. cerr) or ""))
+      return ok, cerr
+    end
+
+    if sid ~= "" then
+      local req = { session_id = sid }
+      if win_id and win_id ~= "" then req.window_id = win_id end
+      if undoable then req.undoable = true end
+      local ok, res, err = pcall(srv.call, "session.close_window", req)
+      if ok and res ~= nil then
+        log_wt("CLOSE_WIN remote_rpc sid=" .. tostring(sid) .. " wid=" .. tostring(win_id) .. " ok=true")
+        return true, nil
+      end
+      local primary_err = not ok and tostring(res) or tostring(err or "nil")
+      -- Fallback: ask the remote host's own Rex Server to close the window directly via worktree_exec.
+      local fb, fberr = run_wt_op(ctx, "close_window", {
+        session_id = sid,
+        window_id = (win_id and win_id ~= "") and win_id or nil,
+        undoable = undoable == true,
+      })
+      if fb then
+        log_wt("CLOSE_WIN remote_fallback sid=" .. tostring(sid) .. " wid=" .. tostring(win_id) .. " ok=true primary_err=" .. primary_err)
+        return true, nil
+      end
+      log_wt("CLOSE_WIN remote_failed sid=" .. tostring(sid) .. " wid=" .. tostring(win_id) .. " primary_err=" .. primary_err .. " fallback_err=" .. tostring(fberr))
+      return false, tostring(fberr or primary_err)
+    end
+    log_wt("CLOSE_WIN skipped missing session_id wid=" .. tostring(win_id))
+    return false, "missing session_id"
+  end
+
+  local function collect_worktree_windows(ctx, wt_root, repo_name, primary_sid, primary_wid)
+    local others = {}
+    local seen = {}
+    local primary_key = (primary_sid and primary_wid) and (primary_sid .. "|" .. primary_wid) or nil
+
+    local scan_sids = {}
+    local seen_sids = {}
+    local function add_sid(sid)
+      if sid and sid ~= "" and not seen_sids[sid] then
+        seen_sids[sid] = true
+        table.insert(scan_sids, sid)
+      end
+    end
+    add_sid(primary_sid)
+    if repo_name and repo_name ~= "" then
+      add_sid(find_project_session(ctx, repo_name))
+    end
+
+    for _, sid in ipairs(scan_sids) do
+      local tabs = map_open_tabs_by_path(ctx, sid)
+      for _, t in ipairs(tabs) do
+        if tab_matches_worktree(t, wt_root) then
+          local key = sid .. "|" .. t.window_id
+          if key ~= primary_key and not seen[key] then
+            seen[key] = true
+            table.insert(others, { session_id = sid, window_id = t.window_id })
+          end
+        end
+      end
+    end
+
+    -- Close sibling tabs in the same worktree first, and the triggering tab last.
+    if primary_sid and primary_sid ~= "" then
+      if primary_wid and primary_wid ~= "" then
+        table.insert(others, { session_id = primary_sid, window_id = primary_wid })
+      elseif #others == 0 then
+        table.insert(others, { session_id = primary_sid, window_id = nil })
+      end
+    end
+    return others
+  end
+
   -- Internal fast non-interactive RPC endpoint invoked when a remote Rex desktop client
   -- manages worktrees on this host (keeps rex.ui.pick on the caller with zero 10s RPC timeout).
   rex.action{
@@ -548,10 +688,20 @@ function M.setup(opts)
       name = "string?",
       force = "boolean?",
       delete_branch = "boolean?",
+      session_id = "string?",
+      window_id = "string?",
+      undoable = "boolean?",
     },
     run = function(_ctx, args)
       if type(args) ~= "table" or type(args.op) ~= "string" then
         return { ok = false, error = "missing op" }
+      end
+      if args.op == "close_window" then
+        local ok, cerr = close_window_local(args.session_id, args.window_id, args.undoable == true)
+        if not ok then
+          return { ok = false, error = tostring(cerr or S.unknown_err) }
+        end
+        return { ok = true, data = { closed = true } }
       end
       local data, err, open_cmd = exec_local_op(args.op, args)
       if not data then
@@ -570,7 +720,7 @@ function M.setup(opts)
     if target_sid then
       local open_tabs = map_open_tabs_by_path(ctx, target_sid)
       for _, t in ipairs(open_tabs) do
-        if path_matches_worktree(t.cwd, wt_path) then
+        if tab_matches_worktree(t, wt_path) then
           select_session_window(ctx, target_sid, t.window_id)
           return target_sid, t.window_id, true
         end
@@ -737,9 +887,12 @@ function M.setup(opts)
       end
 
       if choice == "close_tab_only" then
-        close_window(ctx, win_id, true)
+        close_target_window(ctx, ctx and ctx.session_id, win_id, true)
         return { action = "close_tab_only", window_id = win_id }
       end
+
+      -- Collect ALL tabs open in this worktree BEFORE remove renames the folder to .deleting-*
+      local windows_to_close = collect_worktree_windows(ctx, info.wt_root, info.repo_name, ctx and ctx.session_id, win_id)
 
       local rm_out, rm_err = run_wt_op(ctx, "remove", {
         path = info.wt_root,
@@ -751,13 +904,18 @@ function M.setup(opts)
         return nil
       end
 
-      log_wt("CLOSE_OK wt=" .. tostring(info.wt_root) .. " choice=" .. tostring(choice))
-      close_window(ctx, win_id, false)
+      log_wt("CLOSE_OK wt=" .. tostring(info.wt_root) .. " choice=" .. tostring(choice) .. " tabs=" .. tostring(#windows_to_close))
+      local closed_ids = {}
+      for _, target in ipairs(windows_to_close) do
+        close_target_window(ctx, target.session_id, target.window_id, false)
+        if target.window_id then table.insert(closed_ids, target.window_id) end
+      end
       return {
         action = choice,
         wt_root = info.wt_root,
         branch = info.branch,
         window_id = win_id,
+        closed_window_ids = closed_ids,
       }
     end,
   }
@@ -786,7 +944,7 @@ function M.setup(opts)
       for _, w in ipairs(data.worktrees) do
         local matched_wid = nil
         for _, t in ipairs(open_tabs) do
-          if path_matches_worktree(t.cwd, w.path) then
+          if tab_matches_worktree(t, w.path) then
             matched_wid = t.window_id
             break
           end
