@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 DEFAULT_REPO = "wuyuxiangX/rex-worktree"
 
 ADJECTIVES = [
@@ -1105,7 +1105,10 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     if rex_bin:
         try:
             rv = subprocess.check_output([rex_bin, "version"], text=True, stderr=subprocess.DEVNULL).splitlines()[0]
-            record(True, "rex", rv)
+            ver_m = re.search(r"(\d+\.\d+(?:\.\d+)?)", rv)
+            has_11 = bool(ver_m and parse_version_tuple(ver_m.group(1)) >= (1, 1, 0))
+            caps = "Rex 1.1+ features active (login_path, rex.log, cross-session RPC)" if has_11 else "Rex 1.0 compat mode (1.1+ APIs auto-enabled on upgrade)"
+            record(True, "rex", f"{rv} · {caps}")
         except Exception:
             record(False, "rex", f"{rex_bin} failed to run")
     else:

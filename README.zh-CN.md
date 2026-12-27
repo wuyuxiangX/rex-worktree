@@ -24,7 +24,7 @@
 - **单面板切换 / 巡检 / 清理** — `Ctrl+Cmd+P` 一键查看当前项目所有 Worktree（实时标出「已开 Tab / 仅磁盘 / 未提交 / 未推送」），回车直跳已有 Tab 不重复开页，顺手一键 `prune` 过期目录。
 - **自动带 `.env` 与初始化钩子** — 新建 Worktree 时自动从主仓库复制 `.env` / `.env.local` 等未追踪配置，支持可选的初始化脚本与启动命令。
 - **跨机远程宿主机无缝操作** — 在一台 Mac（或 iPad/iPhone）上远程连接另一台 Mac / Linux Rex Server 时，直接按 `Ctrl+Cmd+N / W / P` 即可在目标宿主机上新建、切换、删除 Worktree（交互面板留在当前端无超时，底层 `rex-wt` 自动代理到目标宿主机执行）。
-- **零编译、跨平台** — 纯 Rex Lua + Python 3 标准库 CLI（`rex-wt`），macOS 与 Linux 开箱即用。
+- **零编译、跨平台、全面兼容 Rex 1.0 / 1.1+** — 纯 Rex Lua + Python 3 标准库 CLI（`rex-wt`），macOS 与 Linux 开箱即用；检测到 Rex 1.1+ 时自动启用 `rex.exec.login_path()`、`rex.log`、`rex.fs` 及文件浏览器 CWD 识别，在 1.0.x 上自动无缝回退。
 
 ## 一键安装
 

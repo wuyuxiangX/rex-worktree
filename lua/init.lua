@@ -27,10 +27,55 @@ local M = {}
 
 local TERMINAL = "com.superlogical.terminal"
 local SHELL_FLAVOR = "com.superlogical.terminal.shell"
+local FS_BROWSER = "com.superlogical.fs.browser"
 local HOME = os.getenv("HOME") or "/"
 local BINDIR = "@BINDIR@"
 if BINDIR:sub(1, 1) == "@" then BINDIR = HOME .. "/.local/bin" end
 local CLI = BINDIR .. "/rex-wt"
+
+local cached_login_path = nil
+local function get_login_path()
+  if cached_login_path ~= nil then
+    return cached_login_path ~= "" and cached_login_path or nil
+  end
+  local ok_fn, fn = pcall(function() return rex.exec and rex.exec.login_path end)
+  if ok_fn and type(fn) == "function" then
+    local ok, lp = pcall(fn)
+    if ok and type(lp) == "string" and lp ~= "" then
+      cached_login_path = lp
+      return lp
+    end
+  end
+  cached_login_path = ""
+  return nil
+end
+
+local function path_exists(p)
+  if type(p) ~= "string" or p == "" then return false end
+  local ok_fs, stat_fn = pcall(function() return rex.fs and rex.fs.stat end)
+  if ok_fs and type(stat_fn) == "function" then
+    local ok, st = pcall(stat_fn, p)
+    if ok and st ~= nil then return true end
+  end
+  local f = io.open(p, "r")
+  if f then
+    f:close()
+    return true
+  end
+  return false
+end
+
+local function resolve_cli()
+  if path_exists(CLI) then return CLI end
+  return "rex-wt"
+end
+
+local function server_log(level, msg)
+  local ok_fn, fn = pcall(function() return rex.log end)
+  if ok_fn and type(fn) == "function" then
+    pcall(fn, level or "info", "[rex-worktree] " .. tostring(msg))
+  end
+end
 
 local defaults = {
   new_key = "ctrl+cmd+n",
@@ -225,6 +270,12 @@ local function block_cwd(ctx, session_id, block_id)
   local ok2, pwd = pcall(block_call, ctx, TERMINAL, "pwd", req)
   if ok2 and type(pwd) == "table" and pwd.path and pwd.path ~= "" then
     return pwd.path
+  end
+  -- Rex 1.1.0+ native file browser block support (com.superlogical.fs.browser)
+  local ok3, fs_info = pcall(block_call, ctx, FS_BROWSER, "pwd", req)
+  if ok3 and type(fs_info) == "table" then
+    local fp = fs_info.path or fs_info.cwd or fs_info.dir
+    if type(fp) == "string" and fp ~= "" then return fp end
   end
   return nil
 end
@@ -459,7 +510,8 @@ function M.setup(opts)
 
   local S = make_strings(detect_zh(cfg.lang))
 
-  local function log_wt(msg)
+  local function log_wt(msg, level)
+    server_log(level or "info", msg)
     if not cfg.log_file or cfg.log_file == "" then return end
     local f = io.open(cfg.log_file, "a")
     if f then
@@ -484,12 +536,17 @@ function M.setup(opts)
   end
 
   local function show_err(title, detail)
-    log_wt("ERROR: " .. tostring(title) .. " | " .. tostring(detail))
+    log_wt("ERROR: " .. tostring(title) .. " | " .. tostring(detail), "warn")
     show_notice(title, detail)
   end
 
   local function run_json(argv, timeout_sec)
-    local res, err = rex.exec(argv, { timeout = timeout_sec or 30 })
+    local exec_opts = { timeout = timeout_sec or 30 }
+    local lp = get_login_path()
+    if lp then
+      exec_opts.env = { PATH = lp }
+    end
+    local res, err = rex.exec(argv, exec_opts)
     if not res then return nil, err or S.exec_err_title end
     if res.code ~= 0 then
       local msg = (res.stderr and res.stderr ~= "") and res.stderr or ("exit " .. tostring(res.code))
@@ -504,19 +561,20 @@ function M.setup(opts)
 
   local function exec_local_op(op, params)
     params = params or {}
+    local cli = resolve_cli()
     local argv
     local timeout_sec = 20
 
     if op == "bases" then
-      argv = { CLI, "bases", "--repo", params.repo or HOME, "--json" }
+      argv = { cli, "bases", "--repo", params.repo or HOME, "--json" }
     elseif op == "list" then
-      argv = { CLI, "list", "--repo", params.repo or HOME, "--json" }
+      argv = { cli, "list", "--repo", params.repo or HOME, "--json" }
     elseif op == "inspect" then
-      argv = { CLI, "inspect", "--repo", params.repo or HOME, "--json" }
+      argv = { cli, "inspect", "--repo", params.repo or HOME, "--json" }
       timeout_sec = 15
     elseif op == "new" then
       argv = {
-        CLI, "new",
+        cli, "new",
         "--repo", params.repo or HOME,
         "--worktree-root", cfg.worktree_root,
         "--branch-prefix", cfg.branch_prefix,
@@ -542,13 +600,13 @@ function M.setup(opts)
       end
       timeout_sec = 90
     elseif op == "remove" then
-      argv = { CLI, "remove", "--fast", "--json" }
+      argv = { cli, "remove", "--fast", "--json" }
       if params.force then table.insert(argv, "--force") end
       if params.delete_branch then table.insert(argv, "--delete-branch") end
       table.insert(argv, params.path or params.repo or HOME)
       timeout_sec = 15
     elseif op == "prune" then
-      argv = { CLI, "prune", "--repo", params.repo or HOME, "--worktree-root", cfg.worktree_root, "--json" }
+      argv = { cli, "prune", "--repo", params.repo or HOME, "--worktree-root", cfg.worktree_root, "--json" }
     else
       return nil, "unsupported worktree_exec op: " .. tostring(op), nil
     end
@@ -963,12 +1021,13 @@ function M.setup(opts)
         table.insert(items, {
           id = "wt:" .. w.path,
           title = dot .. w.slug .. "  ·  " .. br,
-          subtitle = "[" .. table.concat(badges, " · ") .. "]  " .. (w.short_path or w.path),
+          subtitle = w.short_path or w.path,
+          detail = table.concat(badges, " · "),
           icon = w.is_main and "folder" or "branch",
         })
       end
 
-      table.insert(items, { id = "__new__", title = S.new_wt_item, subtitle = S.new_wt_sub, icon = "branch" })
+      table.insert(items, { id = "__new__", title = S.new_wt_item, subtitle = S.new_wt_sub, icon = "plus" })
       table.insert(items, { id = "__prune__", title = S.prune_item, subtitle = S.prune_sub, icon = "gear" })
 
       local chosen = rex.ui.pick{
